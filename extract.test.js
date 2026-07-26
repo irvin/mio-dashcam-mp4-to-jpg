@@ -1,4 +1,6 @@
 const assert = require('assert');
+const path = require('path');
+const { spawnSync } = require('child_process');
 const { describe, it } = require('node:test');
 
 const {
@@ -147,6 +149,50 @@ describe('buildTimelineJobs', () => {
     assert.ok(jobs.every((j) => j.gps == null));
   });
 
+  it('gps-offset shifts only EXIF GPS source, not capture time', () => {
+    const rmcList = [
+      rmcAt(t0 + 0 * 1000, 35.0, 139.0),
+      rmcAt(t0 + 1 * 1000, 35.01, 139.01),
+      rmcAt(t0 + 2 * 1000, 35.02, 139.02),
+    ];
+    const { jobs, stats } = buildTimelineJobs({
+      durationSec: 2,
+      intervalSec: 1,
+      rmcList,
+      gpsOffset: 1,
+      policy: 'optional',
+      fps: 15,
+      maxFrame: 90,
+      frameOffset: 0,
+    });
+
+    assert.strictEqual(jobs.length, 2);
+    assert.strictEqual(stats.withGps, 2);
+    assert.strictEqual(jobs[0].utcMs, t0);
+    assert.strictEqual(jobs[0].gps.latDec, 35.01);
+    assert.strictEqual(jobs[1].utcMs, t0 + 1000);
+    assert.strictEqual(jobs[1].gps.latDec, 35.02);
+  });
+
+  it('missing does not emit GPS anchor slots when gps-offset is out of range', () => {
+    const warnings = [];
+    const { jobs, stats } = buildTimelineJobs({
+      durationSec: 1,
+      intervalSec: 1,
+      rmcList: [rmcAt(t0)],
+      gpsOffset: 1,
+      policy: 'missing',
+      fps: 15,
+      maxFrame: 90,
+      frameOffset: 0,
+      onWarn: (m) => warnings.push(m),
+    });
+
+    assert.strictEqual(jobs.length, 0);
+    assert.strictEqual(stats.skippedGpsOffset, 1);
+    assert.ok(warnings.some((m) => m.includes('gps-offset')));
+  });
+
   it('applies frame-offset and skips over-max frames', () => {
     const warnings = [];
     const { jobs, stats } = buildTimelineJobs({
@@ -197,5 +243,18 @@ describe('frame helpers still work', () => {
   it('integer fps uses first frame of calendar second', () => {
     assert.strictEqual(frameIndexFromVideoTime(2.9, 15), 30);
     assert.strictEqual(applyFrameOffset(30, 7), 37);
+  });
+});
+
+describe('batch CLI validation', () => {
+  it('rejects invalid gps-policy before running extraction', () => {
+    const script = path.join(__dirname, 'batch-extract.js');
+    const result = spawnSync(process.execPath, [script, '--gps-policy', 'nope'], {
+      cwd: __dirname,
+      encoding: 'utf8',
+    });
+
+    assert.notStrictEqual(result.status, 0);
+    assert.match(result.stderr, /--gps-policy 須為 require\|optional\|missing/);
   });
 });

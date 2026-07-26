@@ -9,6 +9,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const extractJs = path.join(__dirname, 'extract.js');
+const GPS_POLICIES = new Set(['require', 'optional', 'missing']);
 
 function printHelp() {
   console.log(`
@@ -136,6 +137,10 @@ function parseBatchDirs(argv) {
         .trim()
         .toLowerCase();
       gpsPolicy = v || 'require';
+      if (!GPS_POLICIES.has(gpsPolicy)) {
+        console.error('--gps-policy 須為 require|optional|missing');
+        process.exit(1);
+      }
     }
   }
   return { videoDir, nmeaDir, dryRun, gpsPolicy };

@@ -330,6 +330,7 @@ function buildTimelineJobs({
     let timeSource;
     let gps = null;
     let gga = null;
+    let hasGpsAtTime = false;
 
     if (!hasNmea) {
       utcMs = DEFAULT_1900_UTC_MS + Math.round(t * 1000);
@@ -338,21 +339,19 @@ function buildTimelineJobs({
       const targetUtc = utc0 + t * 1000;
       const near = findRmcNearUtc(rmcList, targetUtc, half, usedRmc);
       if (near) {
+        hasGpsAtTime = true;
+        usedRmc.add(near.index);
+        utcMs = near.rmc.utcMs;
+        timeSource = 'nmea';
+
         const gi = near.index + gpsOffset;
         if (gi < 0 || gi >= rmcList.length) {
           onWarn(
             `略過 t=${t.toFixed(3)}s GPS：gps-offset 後索引 ${gi} 超出 0…${rmcList.length - 1}`
           );
           skippedGpsOffset += 1;
-          usedRmc.add(near.index);
-          utcMs =
-            prevUtcMs != null ? prevUtcMs + intervalMs : Math.round(targetUtc);
-          timeSource = 'continued';
         } else {
-          usedRmc.add(near.index);
           const rmcGps = rmcList[gi];
-          utcMs = rmcGps.utcMs;
-          timeSource = 'nmea';
           gps = {
             latDec: rmcGps.latDec,
             lonDec: rmcGps.lonDec,
@@ -379,7 +378,7 @@ function buildTimelineJobs({
     }
     prevUtcMs = utcMs;
 
-    if (policy === 'missing' && gps != null) {
+    if (policy === 'missing' && hasGpsAtTime) {
       continue;
     }
 
