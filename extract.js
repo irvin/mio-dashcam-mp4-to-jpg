@@ -41,11 +41,13 @@ function defaultOutDirFromVideo(videoPath) {
 function printHelp() {
   console.log(`
 用法:
-  node extract.js --video <檔.mp4> --nmea <檔.nmea> [選項]
+  node extract.js --video <檔.mp4> [--nmea <檔.nmea>] [選項]
   未指定 --out 時，輸出至 ./_out/<MP4主檔名>/
 
 選項:
   --out <目錄>           輸出目錄（省略則 ./_out/<MP4主檔名>/）
+  --gps-policy <mode>    require|optional|missing（預設 require）。require 須 --nmea；optional／missing 缺 NMEA 時仍輸出（時間自 1900-01-01 UTC）
+  --sample-interval <秒> 缺 GPS 時時間軸間隔秒數（預設 1）。與校正用 --sample-step（RMC 索引間隔）不同
   --gps-offset <N>       整數；GPS 用「錨點 RMC 索引 ±N」（預設 0）。例：-1＝更早一筆 RMC
   --frame-offset <N|-N>  整數；在算出的 frame_index 上加 N 幀（預設 0）。正數寫 5，負數寫 -3。例：5 則 f15→f20
   --rotate-deg <deg>     擷取後先順時針旋轉指定角度，再裁切/疊字/寫 EXIF（預設 0）。例：--rotate-deg 2
@@ -65,16 +67,23 @@ function printHelp() {
 
 範例:
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --offset +09:00 --gps-offset -1
+  node extract.js --video ./FILE260403-103546F.mp4 --gps-policy optional --sample-interval 1 --offset +09:00
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --out ./_out/FILE260403-103546F/calibrate --sample-duration 5 --sample-step 1 --offset +09:00 --frame-offset 7 --crop 2560x1355 --make Mio --model "MiVu 868W"
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --out ./_out/FILE260403-103546F/sparse --sample-step 2 --offset +09:00
 `);
 }
+
+const GPS_POLICIES = new Set(['require', 'optional', 'missing']);
+/** 無 NMEA 時時間軸起點（UTC） */
+const DEFAULT_1900_UTC_MS = Date.UTC(1900, 0, 1);
 
 function parseArgs(argv) {
   const opts = {
     video: null,
     nmea: null,
     outDir: null,
+    gpsPolicy: 'require',
+    sampleInterval: 1,
     gpsOffset: 0,
     frameOffset: 0,
     rotateDeg: 0,
@@ -100,7 +109,23 @@ function parseArgs(argv) {
     if (a === '--video') opts.video = argv[++i];
     else if (a === '--nmea') opts.nmea = argv[++i];
     else if (a === '--out') opts.outDir = argv[++i];
-    else if (a === '--gps-offset') {
+    else if (a === '--gps-policy') {
+      const v = String(argv[++i] ?? '')
+        .trim()
+        .toLowerCase();
+      if (!GPS_POLICIES.has(v)) {
+        console.error('--gps-policy 須為 require|optional|missing');
+        process.exit(1);
+      }
+      opts.gpsPolicy = v;
+    } else if (a === '--sample-interval') {
+      const v = parseFloat(argv[++i]);
+      if (!Number.isFinite(v) || v <= 0) {
+        console.error('--sample-interval 須為正數（秒）');
+        process.exit(1);
+      }
+      opts.sampleInterval = v;
+    } else if (a === '--gps-offset') {
       const v = parseInt(argv[++i], 10);
       opts.gpsOffset = Number.isNaN(v) ? 0 : v;
     }
@@ -207,6 +232,194 @@ function applyFrameOffset(frameIndex, frameOffset) {
   }
   if (idx < 0) idx = 0;
   return idx;
+}
+
+/**
+ * 由連續有效 RMC 的 Δt 推算典型間隔；≥80% 落在同一值（容差 50ms）才採用，否則用 fallback。
+ * @param {{ utcMs: number }[]} rmcList
+ * @param {number} fallbackSec
+ */
+function inferSampleInterval(rmcList, fallbackSec) {
+  const fallback =
+    Number.isFinite(fallbackSec) && fallbackSec > 0 ? Number(fallbackSec) : 1;
+  if (!Array.isArray(rmcList) || rmcList.length < 2) return fallback;
+  const deltas = [];
+  for (let i = 1; i < rmcList.length; i++) {
+    const dt = (rmcList[i].utcMs - rmcList[i - 1].utcMs) / 1000;
+    if (Number.isFinite(dt) && dt > 0) deltas.push(dt);
+  }
+  if (deltas.length === 0) return fallback;
+  const TOL = 0.05;
+  /** @type {Map<string, { value: number, count: number }>} */
+  const buckets = new Map();
+  for (const dt of deltas) {
+    const rounded = Math.round(dt / TOL) * TOL;
+    const key = rounded.toFixed(3);
+    const prev = buckets.get(key);
+    if (prev) prev.count += 1;
+    else buckets.set(key, { value: rounded, count: 1 });
+  }
+  let best = null;
+  for (const b of buckets.values()) {
+    if (!best || b.count > best.count) best = b;
+  }
+  if (best && best.count / deltas.length >= 0.8 && best.value > 0) {
+    return best.value;
+  }
+  return fallback;
+}
+
+/**
+ * @param {{ utcMs: number }[]} rmcList
+ * @param {number} targetUtcMs
+ * @param {number} maxDeltaSec
+ * @param {Set<number>} [usedIndices]
+ */
+function findRmcNearUtc(rmcList, targetUtcMs, maxDeltaSec, usedIndices) {
+  let bestIdx = -1;
+  let bestDiff = Infinity;
+  for (let i = 0; i < rmcList.length; i++) {
+    if (usedIndices && usedIndices.has(i)) continue;
+    const diff = Math.abs(rmcList[i].utcMs - targetUtcMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return null;
+  if (bestDiff / 1000 > maxDeltaSec + 1e-9) return null;
+  return { index: bestIdx, rmc: rmcList[bestIdx], deltaMs: bestDiff };
+}
+
+/**
+ * 依影片 duration 建立時間軸 jobs（optional／missing）。
+ * require 維持既有「只遍歷有效 RMC」路徑，不經此函式。
+ */
+function buildTimelineJobs({
+  durationSec,
+  intervalSec,
+  rmcList = [],
+  ggaUtc = [],
+  ggaMaxDeltaMs = 1000,
+  gpsOffset = 0,
+  policy = 'optional',
+  fps,
+  maxFrame,
+  frameOffset = 0,
+  onWarn = () => {},
+}) {
+  const interval =
+    Number.isFinite(intervalSec) && intervalSec > 0 ? Number(intervalSec) : 1;
+  const duration =
+    Number.isFinite(durationSec) && durationSec > 0 ? Number(durationSec) : 0;
+  const hasNmea = Array.isArray(rmcList) && rmcList.length > 0;
+  const utc0 = hasNmea ? rmcList[0].utcMs : DEFAULT_1900_UTC_MS;
+  const half = interval / 2;
+  const intervalMs = Math.round(interval * 1000);
+
+  const usedFrames = new Set();
+  const usedRmc = new Set();
+  const jobs = [];
+  let skippedDuplicate = 0;
+  let skippedOverMax = 0;
+  let skippedGpsOffset = 0;
+  let prevUtcMs = null;
+
+  for (let t = 0; t < duration - 1e-9; t += interval) {
+    let utcMs;
+    let timeSource;
+    let gps = null;
+    let gga = null;
+
+    if (!hasNmea) {
+      utcMs = DEFAULT_1900_UTC_MS + Math.round(t * 1000);
+      timeSource = 'default-1900';
+    } else {
+      const targetUtc = utc0 + t * 1000;
+      const near = findRmcNearUtc(rmcList, targetUtc, half, usedRmc);
+      if (near) {
+        const gi = near.index + gpsOffset;
+        if (gi < 0 || gi >= rmcList.length) {
+          onWarn(
+            `略過 t=${t.toFixed(3)}s GPS：gps-offset 後索引 ${gi} 超出 0…${rmcList.length - 1}`
+          );
+          skippedGpsOffset += 1;
+          usedRmc.add(near.index);
+          utcMs =
+            prevUtcMs != null ? prevUtcMs + intervalMs : Math.round(targetUtc);
+          timeSource = 'continued';
+        } else {
+          usedRmc.add(near.index);
+          const rmcGps = rmcList[gi];
+          utcMs = rmcGps.utcMs;
+          timeSource = 'nmea';
+          gps = {
+            latDec: rmcGps.latDec,
+            lonDec: rmcGps.lonDec,
+            course: rmcGps.course,
+            speedKnots: rmcGps.speedKnots,
+          };
+          const { gga: gNear, deltaMs } = nearestGga(rmcGps.utcMs, ggaUtc);
+          if (gNear && deltaMs <= ggaMaxDeltaMs) {
+            gga = {
+              altitudeM: gNear.altitudeM,
+              hdop: gNear.hdop,
+            };
+          }
+        }
+      } else {
+        utcMs =
+          prevUtcMs != null ? prevUtcMs + intervalMs : Math.round(targetUtc);
+        timeSource = 'continued';
+      }
+    }
+
+    if (prevUtcMs != null && utcMs <= prevUtcMs) {
+      utcMs = prevUtcMs + intervalMs;
+    }
+    prevUtcMs = utcMs;
+
+    if (policy === 'missing' && gps != null) {
+      continue;
+    }
+
+    let frameIndex = frameIndexFromVideoTime(t, fps);
+    frameIndex = applyFrameOffset(frameIndex, frameOffset);
+    if (frameIndex > maxFrame) {
+      onWarn(
+        `略過 t=${t.toFixed(3)}s：frame_index ${frameIndex} 超過上限 ${maxFrame}`
+      );
+      skippedOverMax += 1;
+      continue;
+    }
+    if (usedFrames.has(frameIndex)) {
+      onWarn(`略過重複 frame_index ${frameIndex}（t=${t.toFixed(3)}s）`);
+      skippedDuplicate += 1;
+      continue;
+    }
+    usedFrames.add(frameIndex);
+
+    jobs.push({
+      frameIndex,
+      t,
+      utcMs,
+      timeSource,
+      gps,
+      gga,
+    });
+  }
+
+  jobs.sort((a, b) => a.frameIndex - b.frameIndex);
+  return {
+    jobs,
+    stats: {
+      skippedDuplicate,
+      skippedOverMax,
+      skippedGpsOffset,
+      withGps: jobs.filter((j) => j.gps != null).length,
+      withoutGps: jobs.filter((j) => j.gps == null).length,
+    },
+  };
 }
 
 function stripChecksum(line) {
@@ -521,17 +734,9 @@ function buildExifTags(meta) {
 
   const { dateTime: localDt, subSec } = utcMsToLocalExif(utcMs, offsetMinutes);
   const offStr = formatOffsetExif(offsetMinutes);
+  const hasGps = Number.isFinite(latDec) && Number.isFinite(lonDec);
 
   const tags = {
-    GPSLatitude: Math.abs(latDec),
-    GPSLongitude: Math.abs(lonDec),
-    GPSLatitudeRef: latDec >= 0 ? 'N' : 'S',
-    GPSLongitudeRef: lonDec >= 0 ? 'E' : 'W',
-    GPSMapDatum: 'WGS-84',
-    // 逐步回補測試（第 1 組）：先只加回日期，不加 GPS 時分秒
-    GPSDateStamp: formatGpsDateStamp(utcMs),
-    // 第 3 組：確認 GPSTimeStamp 會觸發 Panoramax UTC 顯示，故維持不寫入
-    GPSVersionID: '2 3 0 0',
     // 時間欄位盡量對齊參考圖（Mapillary downloader 產物）的寫法與群組分佈
     DateTimeOriginal: localDt,
     DateTimeDigitized: localDt,
@@ -551,27 +756,44 @@ function buildExifTags(meta) {
     SubSecTimeOriginal: subSec,
     SubSecTimeDigitized: subSec,
     Software: EXIF_SOFTWARE,
-    GPSTrack: course,
-    GPSTrackRef: 'T',
-    GPSImgDirection: course,
-    GPSImgDirectionRef: 'T',
   };
-  if (Number.isFinite(altM)) {
-    tags.GPSAltitude = Math.abs(altM);
-    tags.GPSAltitudeRef = altM >= 0 ? 0 : 1;
+
+  if (hasGps) {
+    tags.GPSLatitude = Math.abs(latDec);
+    tags.GPSLongitude = Math.abs(lonDec);
+    tags.GPSLatitudeRef = latDec >= 0 ? 'N' : 'S';
+    tags.GPSLongitudeRef = lonDec >= 0 ? 'E' : 'W';
+    tags.GPSMapDatum = 'WGS-84';
+    // 逐步回補測試（第 1 組）：先只加回日期，不加 GPS 時分秒
+    tags.GPSDateStamp = formatGpsDateStamp(utcMs);
+    // 第 3 組：確認 GPSTimeStamp 會觸發 Panoramax UTC 顯示，故維持不寫入
+    tags.GPSVersionID = '2 3 0 0';
+    tags.GPSTrack = course;
+    tags.GPSTrackRef = 'T';
+    tags.GPSImgDirection = course;
+    tags.GPSImgDirectionRef = 'T';
+    if (Number.isFinite(altM)) {
+      tags.GPSAltitude = Math.abs(altM);
+      tags.GPSAltitudeRef = altM >= 0 ? 0 : 1;
+    }
+    if (Number.isFinite(hdop)) {
+      tags.GPSDOP = hdop;
+    }
+    if (Number.isFinite(speedKmh)) {
+      tags.GPSSpeed = String(Math.round(speedKmh * 1000) / 1000);
+      tags.GPSSpeedRef = 'K';
+    }
   }
-  if (Number.isFinite(hdop)) {
-    tags.GPSDOP = hdop;
-  }
-  if (Number.isFinite(speedKmh)) {
-    tags.GPSSpeed = String(Math.round(speedKmh * 1000) / 1000);
-    tags.GPSSpeedRef = 'K';
-  }
+
   if (make) tags.Make = make;
   if (model) tags.Model = model;
   if (artist) tags.Artist = artist;
 
   return tags;
+}
+
+function exifHasGps(meta) {
+  return Number.isFinite(meta?.latDec) && Number.isFinite(meta?.lonDec);
 }
 
 /** 單次 select 串接過長時 ffmpeg 會解析／記憶體失敗，故分批 */
@@ -723,7 +945,12 @@ async function writeGpsExif(jpegPath, meta) {
   } catch (_) {
     // 讀不到尺寸時不阻斷主流程，維持原有 EXIF/GPS 寫入
   }
-  await exiftool.write(jpegPath, tags, ['-overwrite_original', '-XMP:all=']);
+  const writeArgs = ['-overwrite_original', '-XMP:all='];
+  // 無 GPS 時清除可能殘留的整組 GPS，避免覆寫舊檔留下座標
+  if (!exifHasGps(meta)) {
+    writeArgs.push('-GPS:all=');
+  }
+  await exiftool.write(jpegPath, tags, writeArgs);
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -924,23 +1151,37 @@ async function main() {
   const fullCalByStep =
     process.argv.includes('--sample-step') && !windowCal;
   const sampleMode = windowCal || fullCalByStep;
+  const gpsPolicy = opts.gpsPolicy || 'require';
+  const allowMissingNmea = !sampleMode && (gpsPolicy === 'optional' || gpsPolicy === 'missing');
 
   if (!opts.nmea) {
-    console.error(
-      sampleMode
-        ? '請提供 --nmea（校正模式必須搭配 NMEA）'
-        : '請提供 --nmea'
-    );
-    printHelp();
-    process.exit(1);
+    if (!allowMissingNmea) {
+      console.error(
+        sampleMode
+          ? '請提供 --nmea（校正模式必須搭配 NMEA）'
+          : '請提供 --nmea'
+      );
+      printHelp();
+      process.exit(1);
+    }
   }
   if (!fs.existsSync(opts.video)) {
     console.error('找不到影片:', opts.video);
     process.exit(1);
   }
   if (opts.nmea && !fs.existsSync(opts.nmea)) {
-    console.error('找不到 NMEA:', opts.nmea);
-    process.exit(1);
+    if (!allowMissingNmea) {
+      console.error('找不到 NMEA:', opts.nmea);
+      process.exit(1);
+    }
+    console.warn(
+      `找不到 NMEA: ${opts.nmea}；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
+    );
+    opts.nmea = null;
+  } else if (!opts.nmea && allowMissingNmea) {
+    console.warn(
+      `未提供 NMEA；使用 1900-01-01 00:00:00 UTC 作為起始時間（gps-policy=${gpsPolicy}）`
+    );
   }
 
   if (sampleMode) {
@@ -959,68 +1200,120 @@ async function main() {
   const offsetMinutes = parseTzOffsetToMinutes(opts.tzOffsetStr);
   const ggaMax = Number.isFinite(opts.ggaMaxDeltaMs) ? opts.ggaMaxDeltaMs : 1000;
 
-  const nmeaText = fs.readFileSync(opts.nmea, 'utf8');
-  const { rmcList, ggaList } = parseNmeaFile(nmeaText);
-  if (rmcList.length === 0) {
-    console.error('NMEA 中沒有有效的 $xxRMC（狀態 A）');
-    process.exit(1);
+  let rmcList = [];
+  let ggaList = [];
+  let ggaUtc = [];
+  if (opts.nmea) {
+    const nmeaText = fs.readFileSync(opts.nmea, 'utf8');
+    ({ rmcList, ggaList } = parseNmeaFile(nmeaText));
+    if (rmcList.length === 0) {
+      if (gpsPolicy === 'require') {
+        console.error('NMEA 中沒有有效的 $xxRMC（狀態 A）');
+        process.exit(1);
+      }
+      console.warn(
+        `NMEA 無有效 $xxRMC（狀態 A）；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
+      );
+    } else {
+      ggaUtc = attachGgaUtcMsMonotonic(ggaList, rmcList[0]);
+    }
   }
-
-  const utc0 = rmcList[0].utcMs;
-  const ggaUtc = attachGgaUtcMsMonotonic(ggaList, rmcList[0]);
 
   const probe = ffprobeVideoMeta(opts.video);
   const fps = probe.fps;
+  const durationSec = Number.isFinite(probe.duration) ? probe.duration : 0;
   const maxFrame =
     probe.nbFrames != null && probe.nbFrames > 0
       ? probe.nbFrames - 1
-      : Math.max(0, Math.floor((probe.duration || 0) * fps) - 1);
+      : Math.max(0, Math.floor(durationSec * fps) - 1);
 
   fs.mkdirSync(opts.outDir, { recursive: true });
 
-  const usedFrames = new Set();
-  const jobs = [];
+  /** @type {any[]} */
+  let jobs = [];
+  let skippedCount = 0;
+  let withGpsCount = 0;
+  let withoutGpsCount = 0;
+  let intervalUsed = opts.sampleInterval;
 
-  const go = opts.gpsOffset;
-  for (let i = 0; i < rmcList.length; i++) {
-    const rmc = rmcList[i];
-    const tBase = (rmc.utcMs - utc0) / 1000;
+  if (gpsPolicy === 'require') {
+    const utc0 = rmcList[0].utcMs;
+    const usedFrames = new Set();
+    const go = opts.gpsOffset;
+    for (let i = 0; i < rmcList.length; i++) {
+      const rmc = rmcList[i];
+      const tBase = (rmc.utcMs - utc0) / 1000;
 
-    const gi = i + go;
-    if (gi < 0 || gi >= rmcList.length) {
-      console.warn(
-        `略過 RMC #${i}：gps-offset 後索引 ${gi} 超出 0…${rmcList.length - 1}`
-      );
-      continue;
+      const gi = i + go;
+      if (gi < 0 || gi >= rmcList.length) {
+        console.warn(
+          `略過 RMC #${i}：gps-offset 後索引 ${gi} 超出 0…${rmcList.length - 1}`
+        );
+        skippedCount += 1;
+        continue;
+      }
+      const rmcGps = rmcList[gi];
+
+      let frameIndex = frameIndexFromVideoTime(tBase, fps);
+      if (frameIndex < 0) frameIndex = 0;
+      frameIndex = applyFrameOffset(frameIndex, opts.frameOffset);
+      if (frameIndex > maxFrame) {
+        console.warn(
+          `略過 RMC #${i}：frame_index ${frameIndex} 超過上限 ${maxFrame}（t=${tBase.toFixed(3)}s）`
+        );
+        skippedCount += 1;
+        continue;
+      }
+      if (usedFrames.has(frameIndex)) {
+        console.warn(`略過重複 frame_index ${frameIndex}（RMC #${i}）`);
+        skippedCount += 1;
+        continue;
+      }
+      usedFrames.add(frameIndex);
+
+      const { gga, deltaMs } = nearestGga(rmcGps.utcMs, ggaUtc);
+      const ggaOk = gga && deltaMs <= ggaMax;
+
+      jobs.push({
+        frameIndex,
+        t: tBase,
+        utcMs: rmcGps.utcMs,
+        timeSource: 'nmea',
+        gps: {
+          latDec: rmcGps.latDec,
+          lonDec: rmcGps.lonDec,
+          course: rmcGps.course,
+          speedKnots: rmcGps.speedKnots,
+        },
+        gga: ggaOk ? gga : null,
+        deltaMs,
+        ggaSkipped: gga && !ggaOk,
+      });
     }
-    const rmcGps = rmcList[gi];
-
-    let frameIndex = frameIndexFromVideoTime(tBase, fps);
-    if (frameIndex < 0) frameIndex = 0;
-    frameIndex = applyFrameOffset(frameIndex, opts.frameOffset);
-    if (frameIndex > maxFrame) {
-      console.warn(
-        `略過 RMC #${i}：frame_index ${frameIndex} 超過上限 ${maxFrame}（t=${tBase.toFixed(3)}s）`
-      );
-      continue;
-    }
-    if (usedFrames.has(frameIndex)) {
-      console.warn(`略過重複 frame_index ${frameIndex}（RMC #${i}）`);
-      continue;
-    }
-    usedFrames.add(frameIndex);
-
-    const { gga, deltaMs } = nearestGga(rmcGps.utcMs, ggaUtc);
-    const ggaOk = gga && deltaMs <= ggaMax;
-
-    jobs.push({
-      frameIndex,
-      t: tBase,
-      rmc: rmcGps,
-      gga: ggaOk ? gga : null,
-      deltaMs,
-      ggaSkipped: gga && !ggaOk,
+    withGpsCount = jobs.length;
+    withoutGpsCount = 0;
+  } else {
+    intervalUsed = inferSampleInterval(rmcList, opts.sampleInterval);
+    const built = buildTimelineJobs({
+      durationSec,
+      intervalSec: intervalUsed,
+      rmcList,
+      ggaUtc,
+      ggaMaxDeltaMs: ggaMax,
+      gpsOffset: opts.gpsOffset,
+      policy: gpsPolicy,
+      fps,
+      maxFrame,
+      frameOffset: opts.frameOffset,
+      onWarn: (msg) => console.warn(msg),
     });
+    jobs = built.jobs;
+    withGpsCount = built.stats.withGps;
+    withoutGpsCount = built.stats.withoutGps;
+    skippedCount =
+      built.stats.skippedDuplicate +
+      built.stats.skippedOverMax +
+      built.stats.skippedGpsOffset;
   }
 
   jobs.sort((a, b) => a.frameIndex - b.frameIndex);
@@ -1044,22 +1337,26 @@ async function main() {
       if (!fs.existsSync(seqPath)) {
         throw new Error(`預期輸出不存在: ${seqPath}`);
       }
-      const iso = formatIsoFilenameLocal(j.rmc.utcMs, offsetMinutes);
+      const iso = formatIsoFilenameLocal(j.utcMs, offsetMinutes);
       const finalName = `${iso}_f${String(j.frameIndex).padStart(5, '0')}.jpg`;
       const finalPath = path.join(opts.outDir, finalName);
       fs.renameSync(seqPath, finalPath);
 
       await transformJpeg({ input: finalPath, rotateDeg: opts.rotateDeg, crop: opts.crop, jpegQuality: opts.jpegQuality });
 
+      const hasGps = j.gps != null;
       const payload = {
-        latDec: j.rmc.latDec,
-        lonDec: j.rmc.lonDec,
-        utcMs: j.rmc.utcMs,
-        course: j.rmc.course,
-        speedKmh: knotsToKmh(j.rmc.speedKnots),
+        latDec: hasGps ? j.gps.latDec : undefined,
+        lonDec: hasGps ? j.gps.lonDec : undefined,
+        utcMs: j.utcMs,
+        course: hasGps ? j.gps.course : undefined,
+        speedKmh: hasGps ? knotsToKmh(j.gps.speedKnots) : undefined,
         altM:
-          j.gga && Number.isFinite(j.gga.altitudeM) ? j.gga.altitudeM : undefined,
-        hdop: j.gga && Number.isFinite(j.gga.hdop) ? j.gga.hdop : undefined,
+          hasGps && j.gga && Number.isFinite(j.gga.altitudeM)
+            ? j.gga.altitudeM
+            : undefined,
+        hdop:
+          hasGps && j.gga && Number.isFinite(j.gga.hdop) ? j.gga.hdop : undefined,
         offsetMinutes,
         make: opts.make,
         model: opts.model,
@@ -1068,8 +1365,20 @@ async function main() {
 
       await writeGpsExif(finalPath, payload);
 
-      const ggaNote = j.ggaSkipped ? `GGA略過(Δ${j.deltaMs}ms)` : `GGAΔ=${j.deltaMs}ms`;
-      console.log(`${finalName}  frame=${j.frameIndex}  ${ggaNote}`);
+      const gpsNote = hasGps ? 'GPS' : 'no-GPS';
+      const srcNote = j.timeSource || 'nmea';
+      const ggaNote = hasGps
+        ? j.ggaSkipped
+          ? `GGA略過(Δ${j.deltaMs}ms)`
+          : j.deltaMs != null
+            ? `GGAΔ=${j.deltaMs}ms`
+            : j.gga
+              ? 'GGA'
+              : 'no-GGA'
+        : '';
+      console.log(
+        `${finalName}  frame=${j.frameIndex}  ${gpsNote}  ${srcNote}${ggaNote ? `  ${ggaNote}` : ''}`
+      );
     }
   );
 
@@ -1084,8 +1393,10 @@ async function main() {
     opts.rotateDeg != null && opts.rotateDeg !== 0
       ? `，rotate-deg=${opts.rotateDeg}`
       : '';
+  const intervalNote =
+    gpsPolicy === 'require' ? '' : `，sample-interval=${intervalUsed}`;
   console.log(
-    `完成：${jobs.length} 張（fps=${fps}，maxFrame=${maxFrame}，tz=${opts.tzOffsetStr}，gps-offset=${opts.gpsOffset}，write-parallel=${opts.writeParallel}${foNote}${rotateNote}${cropNote}）`
+    `完成：輸出 ${jobs.length}（有 GPS ${withGpsCount}、缺 GPS ${withoutGpsCount}、略過 ${skippedCount}）（gps-policy=${gpsPolicy}${intervalNote}，fps=${fps}，maxFrame=${maxFrame}，tz=${opts.tzOffsetStr}，gps-offset=${opts.gpsOffset}，write-parallel=${opts.writeParallel}${foNote}${rotateNote}${cropNote}）`
   );
 }
 
@@ -1098,13 +1409,16 @@ if (require.main === module) {
 }
 
 module.exports = {
+  DEFAULT_1900_UTC_MS,
   applyFrameOffset,
   buildExifTags,
+  buildTimelineJobs,
   cropTopLeftIfNeeded,
   defaultOutDirFromVideo,
   ffprobeVideoMeta,
   formatIsoFilenameLocal,
   frameIndexFromVideoTime,
+  inferSampleInterval,
   knotsToKmh,
   parseTzOffsetToMinutes,
   rotateJpegIfNeeded,

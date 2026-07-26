@@ -19,12 +19,12 @@ function printHelp() {
 說明:
   - 掃描 <影片目錄> 內頂層的 .mp4（不分大小寫），依**主檔名**（不含副檔名）在 <NMEA目錄> 內尋找
     同名檔（副檔名可為 .nmea/.NMEA/.txt 等）。
-  - 找不到對應 NMEA 時略過並警告。
+  - 找不到對應 NMEA 時：--gps-policy require（預設）略過並警告；optional／missing 仍執行擷取（時間自 1900-01-01 UTC）。
   - 若指定 --out <基底目錄>，每支影片輸出至 <基底目錄>/<主檔名>/；未指定則與 extract 相同（./_out/<主檔名>/）。
   - --dry-run 只列出配對，不執行 extract。
   - 可透過 --write-parallel <N> 轉給 extract.js，平行執行擷取後寫檔（crop/EXIF）。
 
-其餘選項（--offset、--jpeg-quality、--frame-offset、--crop、校正模式等）皆轉給 extract.js。
+其餘選項（--offset、--jpeg-quality、--frame-offset、--crop、--gps-policy、--sample-interval、校正模式等）皆轉給 extract.js。
 `);
 }
 
@@ -48,6 +48,14 @@ function collectForwardArgs(argv) {
       continue;
     }
     if (a === '--gps-offset') {
+      parts.push(a, argv[++i]);
+      continue;
+    }
+    if (a === '--gps-policy') {
+      parts.push(a, argv[++i]);
+      continue;
+    }
+    if (a === '--sample-interval') {
       parts.push(a, argv[++i]);
       continue;
     }
@@ -117,13 +125,20 @@ function parseBatchDirs(argv) {
   let videoDir = null;
   let nmeaDir = null;
   let dryRun = false;
+  let gpsPolicy = 'require';
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--video') videoDir = argv[++i];
     else if (a === '--nmea') nmeaDir = argv[++i];
     else if (a === '--dry-run') dryRun = true;
+    else if (a === '--gps-policy') {
+      const v = String(argv[++i] ?? '')
+        .trim()
+        .toLowerCase();
+      gpsPolicy = v || 'require';
+    }
   }
-  return { videoDir, nmeaDir, dryRun };
+  return { videoDir, nmeaDir, dryRun, gpsPolicy };
 }
 
 function listMp4InDir(dir) {
@@ -188,7 +203,8 @@ function main() {
   }
   const forwardParts = parsed.parts;
   const outBase = parsed.outBase;
-  const { videoDir, nmeaDir, dryRun } = parseBatchDirs(argv);
+  const { videoDir, nmeaDir, dryRun, gpsPolicy } = parseBatchDirs(argv);
+  const allowMissingNmea = gpsPolicy === 'optional' || gpsPolicy === 'missing';
 
   if (!videoDir || !nmeaDir) {
     console.error('請同時提供 --video <影片目錄> 與 --nmea <NMEA目錄>');
@@ -225,28 +241,42 @@ function main() {
   if (dryRun) {
     console.log(`[dry-run] 影片目錄: ${vResolved}`);
     console.log(`[dry-run] NMEA 目錄: ${nResolved}`);
+    console.log(`[dry-run] gps-policy: ${gpsPolicy}`);
   }
 
   let paired = 0;
   let okCount = 0;
   let failCount = 0;
   let skippedNoNmea = 0;
+  let ranWithoutNmea = 0;
   for (const videoPath of videos) {
     const stem = path.basename(videoPath, path.extname(videoPath));
     const nmeaPath = findNmeaForStem(nResolved, stem);
     if (!nmeaPath) {
-      console.warn(`略過（無對應 NMEA）: ${path.basename(videoPath)}`);
-      skippedNoNmea += 1;
-      continue;
+      if (!allowMissingNmea) {
+        console.warn(`略過（無對應 NMEA）: ${path.basename(videoPath)}`);
+        skippedNoNmea += 1;
+        continue;
+      }
+      console.warn(
+        `無對應 NMEA，仍執行（gps-policy=${gpsPolicy}，時間自 1900-01-01 00:00:00 UTC）: ${path.basename(videoPath)}`
+      );
+      ranWithoutNmea += 1;
+    } else {
+      paired += 1;
     }
-    paired += 1;
-    const args = [extractJs, '--video', videoPath, '--nmea', nmeaPath];
+    const args = [extractJs, '--video', videoPath];
+    if (nmeaPath) {
+      args.push('--nmea', nmeaPath);
+    }
     if (outBase != null && String(outBase).trim() !== '') {
       args.push('--out', path.join(path.resolve(outBase), stem));
     }
     args.push(...forwardParts);
     if (dryRun) {
-      console.log(`  → ${stem}  →  ${path.basename(nmeaPath)}`);
+      console.log(
+        `  → ${stem}  →  ${nmeaPath ? path.basename(nmeaPath) : '(無 NMEA)'}`
+      );
       console.log(`  ${process.execPath} ${args.map((x) => (/\s/.test(x) ? JSON.stringify(x) : x)).join(' ')}`);
       continue;
     }
@@ -270,7 +300,7 @@ function main() {
     console.log(`[batch] 完成: ${stem}`);
   }
 
-  if (paired === 0) {
+  if (paired === 0 && ranWithoutNmea === 0) {
     console.error(
       '沒有任何 MP4 與 NMEA 配對成功（請確認 NMEA 主檔名與 MP4 相同，且副檔名為 .nmea／.NMEA 等）'
     );
@@ -283,7 +313,7 @@ function main() {
   }
 
   console.log(
-    `[batch] 摘要：成功 ${okCount}、失敗 ${failCount}、缺少 NMEA 略過 ${skippedNoNmea}`
+    `[batch] 摘要：成功 ${okCount}、失敗 ${failCount}、缺少 NMEA 略過 ${skippedNoNmea}、無 NMEA 仍執行 ${ranWithoutNmea}`
   );
   if (failCount > 0) {
     process.exit(1);
