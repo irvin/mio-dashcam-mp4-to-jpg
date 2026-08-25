@@ -24,8 +24,9 @@ function printHelp() {
   - 若指定 --out <基底目錄>，每支影片輸出至 <基底目錄>/<主檔名>/；未指定則與 extract 相同（./_out/<主檔名>/）。
   - --dry-run 只列出配對，不執行 extract。
   - 可透過 --write-parallel <N> 轉給 extract.js，平行執行擷取後寫檔（crop/EXIF）。
+  - 一般轉檔完成後各子目錄會產生 panoramax.csv；可用 --panoramax-csv-only 只產 CSV。
 
-其餘選項（--offset、--jpeg-quality、--frame-offset、--crop、--gps-policy、--sample-interval、校正模式等）皆轉給 extract.js。
+其餘選項（--offset、--jpeg-quality、--frame-offset、--crop、--gps-policy、--sample-interval、--panoramax-csv-only、校正模式等）皆轉給 extract.js。
 `);
 }
 
@@ -114,6 +115,14 @@ function collectForwardArgs(argv) {
     }
     if (a === '--sample-step') {
       parts.push(a, argv[++i]);
+      continue;
+    }
+    if (a === '--panoramax-csv-only') {
+      parts.push(a);
+      continue;
+    }
+    if (a === '--strict') {
+      parts.push(a);
       continue;
     }
     console.error('未知參數:', a);

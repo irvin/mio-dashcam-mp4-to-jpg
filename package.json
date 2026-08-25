@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test *.test.js tools/*.test.js",
     "batch": "node batch-extract.js",
+    "csv-only": "node extract.js --panoramax-csv-only",
     "batch:mov-gps": "node batch-extract-mov-gps.js",
     "batch:sony-gps-md": "node batch-extract-sony-gps-md.js"
   },

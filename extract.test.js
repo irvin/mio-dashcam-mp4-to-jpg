@@ -12,13 +12,18 @@ const {
   applyFrameOffset,
   buildExifTags,
   buildTimelineJobs,
+  collectPanoramaxCsvRows,
   cropTopLeftIfNeeded,
   frameIndexFromVideoTime,
   inferSampleInterval,
+  jpegBasenameForJob,
+  panoramaxCsvRowFromJob,
   rotateJpegIfNeeded,
   transformJpeg,
   writeGpsExif,
 } = require('./extract');
+
+const { parsePanoramaxCsv } = require('./tools/panoramax-csv');
 
 function rmcAt(utcMs, lat = 35.0, lon = 139.0) {
   return {
@@ -342,5 +347,142 @@ describe('batch CLI validation', () => {
 
     assert.notStrictEqual(result.status, 0);
     assert.match(result.stderr, /--gps-policy 須為 require\|optional\|missing/);
+  });
+
+  it('forwards --panoramax-csv-only in dry-run command line', () => {
+    const script = path.join(__dirname, 'batch-extract.js');
+    const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mio-batch-v-'));
+    const nmeaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mio-batch-n-'));
+    try {
+      fs.writeFileSync(path.join(videoDir, 'DEMO.mp4'), 'x');
+      fs.writeFileSync(path.join(nmeaDir, 'DEMO.nmea'), '$GNRMC,000000.000,V,,,,,,,,,,,\n');
+      const result = spawnSync(
+        process.execPath,
+        [
+          script,
+          '--video',
+          videoDir,
+          '--nmea',
+          nmeaDir,
+          '--dry-run',
+          '--panoramax-csv-only',
+          '--offset',
+          '+12:00',
+        ],
+        { cwd: __dirname, encoding: 'utf8' }
+      );
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.match(result.stdout, /--panoramax-csv-only/);
+    } finally {
+      fs.rmSync(videoDir, { recursive: true, force: true });
+      fs.rmSync(nmeaDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('panoramax csv rows from jobs', () => {
+  it('matches f00157 example for UTC 06:06:32 +12:00', () => {
+    const utcMs = Date.UTC(2026, 7, 14, 6, 6, 32);
+    const offsetMinutes = 12 * 60;
+    const job = {
+      frameIndex: 157,
+      utcMs,
+      timeSource: 'nmea',
+    };
+    const row = panoramaxCsvRowFromJob(job, offsetMinutes);
+    assert.deepStrictEqual(row, {
+      file: '2026-08-14T18-06-32+1200_f00157.jpg',
+      capture_time: '2026-08-14T18:06:32+12:00',
+    });
+    assert.strictEqual(
+      jpegBasenameForJob(utcMs, offsetMinutes, 157),
+      '2026-08-14T18-06-32+1200_f00157.jpg'
+    );
+  });
+
+  it('skips default-1900 timeline rows', () => {
+    const rows = collectPanoramaxCsvRows(
+      [
+        {
+          frameIndex: 0,
+          utcMs: DEFAULT_1900_UTC_MS,
+          timeSource: 'default-1900',
+        },
+        {
+          frameIndex: 15,
+          utcMs: Date.UTC(2026, 7, 14, 6, 6, 32),
+          timeSource: 'nmea',
+        },
+      ],
+      12 * 60
+    );
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0].file, '2026-08-14T18-06-32+1200_f00015.jpg');
+  });
+});
+
+describe('panoramax-csv-only CLI', () => {
+  it('rejects calibrate flags', () => {
+    const script = path.join(__dirname, 'extract.js');
+    const result = spawnSync(
+      process.execPath,
+      [
+        script,
+        '--video',
+        'dummy.mp4',
+        '--nmea',
+        'dummy.nmea',
+        '--panoramax-csv-only',
+        '--sample-duration',
+        '5',
+      ],
+      { cwd: __dirname, encoding: 'utf8' }
+    );
+    assert.notStrictEqual(result.status, 0);
+    assert.match(result.stderr, /--panoramax-csv-only 不可與校正參數/);
+  });
+
+  it('writes csv without creating jpeg when sample video exists', (t) => {
+    const video = path.join(__dirname, 'MIO', 'F', 'EMER260816-094812F.mp4');
+    const nmea = path.join(__dirname, 'MIO', 'NMEA', 'EMER260816-094812F.NMEA');
+    if (!fs.existsSync(video) || !fs.existsSync(nmea)) {
+      t.skip('sample EMER260816-094812F not present');
+    }
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mio-csv-only-'));
+    try {
+      const before = new Set(fs.readdirSync(outDir));
+      const result = spawnSync(
+        process.execPath,
+        [
+          path.join(__dirname, 'extract.js'),
+          '--video',
+          video,
+          '--nmea',
+          nmea,
+          '--out',
+          outDir,
+          '--offset',
+          '+12:00',
+          '--panoramax-csv-only',
+        ],
+        { cwd: __dirname, encoding: 'utf8' }
+      );
+      assert.strictEqual(result.status, 0, result.stderr + result.stdout);
+      const after = fs.readdirSync(outDir);
+      assert.ok(after.includes('panoramax.csv'));
+      assert.ok(
+        after.every((name) => name === 'panoramax.csv' || before.has(name)),
+        `unexpected new files: ${after.join(',')}`
+      );
+      const rows = parsePanoramaxCsv(
+        fs.readFileSync(path.join(outDir, 'panoramax.csv'), 'utf8')
+      );
+      assert.ok(rows.length > 0);
+      assert.match(rows[0].file, /\.jpg$/);
+      assert.match(rows[0].capture_time, /^\d{4}-\d{2}-\d{2}T.+\+\d{2}:\d{2}$/);
+      assert.ok(!after.some((n) => n.endsWith('.jpg')));
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   });
 });

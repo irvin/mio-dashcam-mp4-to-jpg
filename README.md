@@ -21,7 +21,7 @@ npm install
 
 ### 一般模式
 
-每筆有效 GPS RMC 點位輸出一張圖，將 GPS 資訊寫入 EXIF 欄位。
+每筆有效 GPS RMC 點位輸出一張圖，將 GPS 資訊寫入 EXIF 欄位。完成後會在輸出目錄自動產生 **`panoramax.csv`**（`file,capture_time`），`capture_time` 為含時區的 RFC 3339（由 job 的 UTC + `--offset` 計算），供 [Panoramax CLI](https://docs.panoramax.fr/cli/USAGE/#external-metadata) 覆寫拍攝時間（避免平台優先讀 GPS UTC）。
 
 ```bash
 node extract.js \
@@ -34,6 +34,21 @@ node extract.js \
 ```
 
 （亦可省略 **`--out`**，等同 **`./_out/FILE260403-103546F`**。）
+
+### 只產生 panoramax.csv
+
+不抽圖、不修改既有 JPEG，仍用同一套 frame／檔名／時間軸與 GPS policy 計算預計輸出清單：
+
+```bash
+node extract.js \
+  --video ./FILE260403-103546F.mp4 \
+  --nmea ./FILE260403-103546F.NMEA \
+  --out ./_out/FILE260403-103546F \
+  --offset +12:00 \
+  --panoramax-csv-only
+```
+
+（`npm run csv-only -- --video …` 等同帶入 `--panoramax-csv-only`。）不可與校正參數（`--sample-duration`／`--sample-start`／`--sample-step`）併用。CSV-only 產出的是預計清單，目錄內若尚無對應 JPEG，不能直接拿去上傳。
 
 ### 批次（資料夾）
 
@@ -146,11 +161,20 @@ node extract.js \
 | `--sample-duration` | **校正**：有設定時最多輸出 **`N` 筆**（整數≥1）；依 **`--sample-step`** 走 RMC 索引，先略過 `t_base < sample-start` 的錨點，再依序收錄。**須 `--nmea`**（另疊字；EXIF 與一般模式相同） |
 | `--sample-start` | 校正：以 **`t_base`（秒）** 篩掉開頭錨點（預設 `0`）；與 **`--sample-duration`** 搭配時，從第一個 **`t_base ≥ sample-start`** 的錨點起算筆數 |
 | `--sample-step` | **校正**：**RMC 軌跡索引間隔**（整數 **N≥1**，預設 **1**）。依 `rmcList` 取 `i = 0, N, 2N, …`。**全片校正**時必須在命令列出現本參數（例如 `--sample-step 2`） |
+| `--panoramax-csv-only` | 只寫 `panoramax.csv`，不呼叫 ffmpeg、不建立／修改 JPEG |
+| `--strict` | 檔名／`capture_time` 無效時改為非零結束（預設僅警告） |
 | `--help` | 顯示說明 |
 
 ## 輸出檔名
 
 一般模式：`YYYY-MM-DDTHH-mm-ss±HHMM_f#####.jpg`（**當地牆上時間**＋**與 `--offset` 相同之時區後綴**，例如 `+0900`；**非** UTC 的 `Z`，以免排序／閱讀時跨日）
+
+同目錄另有 **`panoramax.csv`**（一般模式預設產生；校正模式不產生）。例：
+
+```csv
+file,capture_time
+2026-08-14T18-06-32+1200_f00157.jpg,2026-08-14T18:06:32+12:00
+```
 
 校正模式：`calibrate_f#####_t*.***s.jpg`（檔名含 frame index 與 t_base）。
 

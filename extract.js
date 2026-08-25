@@ -18,6 +18,10 @@ const {
   rotateJpegIfNeeded,
   transformJpeg,
 } = require('./tools/image-transform');
+const {
+  formatCaptureTimeRfc3339,
+  writePanoramaxCsv,
+} = require('./tools/panoramax-csv');
 const { spawnSync } = require('child_process');
 const { exiftool } = require('exiftool-vendored');
 
@@ -63,11 +67,17 @@ function printHelp() {
   --sample-start <秒>    校正：只取 t_base≥此秒之 RMC（預設 0）
   --sample-duration <N>  校正：有設定時最多輸出 **N** 筆（整數≥1）；依 --sample-step 掃 RMC 索引，自 t_base≥--sample-start 起算。**未設定**且命令列有 --sample-step → 全片 RMC。**須 --nmea**（另疊字；EXIF 與一般模式相同）
   --sample-step <N>      校正：RMC **索引**間隔（整數 ≥1，預設 1）。例：N=2 → 第 0,2,4… 筆（1-based 即 1,3,5…）。**全片**時**須**出現在命令列
+  --panoramax-csv-only   只產生 panoramax.csv（不抽圖／不改 JPEG）；不可與校正參數併用
+  --strict               檔名／capture_time 無效時改為非零結束（預設僅警告）
   --help                 顯示此說明
+
+說明:
+  一般模式完成後會在輸出目錄寫入 panoramax.csv（file,capture_time；RFC 3339＋時區），供 Panoramax CLI 覆寫拍攝時間。校正模式不產生此檔。
 
 範例:
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --offset +09:00 --gps-offset -1
   node extract.js --video ./FILE260403-103546F.mp4 --gps-policy optional --sample-interval 1 --offset +09:00
+  node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --out ./_out/FILE260403-103546F --offset +12:00 --panoramax-csv-only
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --out ./_out/FILE260403-103546F/calibrate --sample-duration 5 --sample-step 1 --offset +09:00 --frame-offset 7 --crop 2560x1355 --make Mio --model "MiVu 868W"
   node extract.js --video ./FILE260403-103546F.mp4 --nmea ./FILE260403-103546F.NMEA --out ./_out/FILE260403-103546F/sparse --sample-step 2 --offset +09:00
 `);
@@ -99,11 +109,21 @@ function parseArgs(argv) {
     sampleStart: 0,
     sampleDuration: null,
     sampleStep: 1,
+    panoramaxCsvOnly: false,
+    strict: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') {
       opts.help = true;
+      continue;
+    }
+    if (a === '--panoramax-csv-only') {
+      opts.panoramaxCsvOnly = true;
+      continue;
+    }
+    if (a === '--strict') {
+      opts.strict = true;
       continue;
     }
     if (a === '--video') opts.video = argv[++i];
@@ -711,6 +731,31 @@ function formatIsoFilenameLocal(utcMs, offsetMinutes) {
   return `${y}-${pad(mo)}-${pad(day)}T${pad(h)}-${pad(mi)}-${pad(s)}${off}`;
 }
 
+/** 一般模式 JPEG basename（與實際輸出檔名一致） */
+function jpegBasenameForJob(utcMs, offsetMinutes, frameIndex) {
+  const iso = formatIsoFilenameLocal(utcMs, offsetMinutes);
+  return `${iso}_f${String(frameIndex).padStart(5, '0')}.jpg`;
+}
+
+/**
+ * 由 job 產生 panoramax.csv 列；default-1900 略過。
+ * @returns {{ file: string, capture_time: string } | null}
+ */
+function panoramaxCsvRowFromJob(job, offsetMinutes, { strict = false, onWarn = console.warn } = {}) {
+  if (!job || job.timeSource === 'default-1900') return null;
+  const file = jpegBasenameForJob(job.utcMs, offsetMinutes, job.frameIndex);
+  const capture_time = formatCaptureTimeRfc3339(job.utcMs, offsetMinutes);
+  if (!capture_time) {
+    const msg = `檔名／capture_time 無效：frame=${job.frameIndex} utcMs=${job.utcMs}`;
+    if (strict) {
+      throw new Error(msg);
+    }
+    onWarn(msg);
+    return null;
+  }
+  return { file, capture_time };
+}
+
 function knotsToKmh(kn) {
   return kn * 1.852;
 }
@@ -1124,111 +1169,12 @@ async function runCalibrationSample(opts, fps, maxFrame) {
   );
 }
 
-async function main() {
-  const opts = parseArgs(process.argv);
-  if (opts.help) {
-    printHelp();
-    process.exit(0);
-  }
-  if (!opts.video) {
-    console.error('請提供 --video');
-    printHelp();
-    process.exit(1);
-  }
-  if (!opts.outDir) {
-    opts.outDir = defaultOutDirFromVideo(opts.video);
-  }
-  if (!opts.outDir) {
-    console.error('無法決定輸出目錄（請指定 --out）');
-    printHelp();
-    process.exit(1);
-  }
-
-  const windowCal =
-    opts.sampleDuration != null &&
-    Number.isFinite(opts.sampleDuration) &&
-    opts.sampleDuration > 0;
-  const fullCalByStep =
-    process.argv.includes('--sample-step') && !windowCal;
-  const sampleMode = windowCal || fullCalByStep;
+/**
+ * 一般模式：建立與抽圖相同的 jobs（供一般轉檔與 --panoramax-csv-only 共用）。
+ */
+function buildNormalModeJobs(opts, { fps, durationSec, maxFrame, rmcList, ggaUtc, offsetMinutes }) {
   const gpsPolicy = opts.gpsPolicy || 'require';
-  const allowMissingNmea = !sampleMode && (gpsPolicy === 'optional' || gpsPolicy === 'missing');
-
-  if (!opts.nmea) {
-    if (!allowMissingNmea) {
-      console.error(
-        sampleMode
-          ? '請提供 --nmea（校正模式必須搭配 NMEA）'
-          : '請提供 --nmea'
-      );
-      printHelp();
-      process.exit(1);
-    }
-  }
-  if (!fs.existsSync(opts.video)) {
-    console.error('找不到影片:', opts.video);
-    process.exit(1);
-  }
-  if (opts.nmea && !fs.existsSync(opts.nmea)) {
-    if (!allowMissingNmea) {
-      console.error('找不到 NMEA:', opts.nmea);
-      process.exit(1);
-    }
-    console.warn(
-      `找不到 NMEA: ${opts.nmea}；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
-    );
-    opts.nmea = null;
-  } else if (!opts.nmea && allowMissingNmea) {
-    console.warn(
-      `未提供 NMEA；使用 1900-01-01 00:00:00 UTC 作為起始時間（gps-policy=${gpsPolicy}）`
-    );
-  }
-
-  if (sampleMode) {
-    const probe = ffprobeVideoMeta(opts.video);
-    const fps = probe.fps;
-    const maxFrame =
-      probe.nbFrames != null && probe.nbFrames > 0
-        ? probe.nbFrames - 1
-        : Math.max(0, Math.floor((probe.duration || 0) * fps) - 1);
-    fs.mkdirSync(opts.outDir, { recursive: true });
-    await runCalibrationSample(opts, fps, maxFrame);
-    await exiftool.end();
-    process.exit(0);
-  }
-
-  const offsetMinutes = parseTzOffsetToMinutes(opts.tzOffsetStr);
   const ggaMax = Number.isFinite(opts.ggaMaxDeltaMs) ? opts.ggaMaxDeltaMs : 1000;
-
-  let rmcList = [];
-  let ggaList = [];
-  let ggaUtc = [];
-  if (opts.nmea) {
-    const nmeaText = fs.readFileSync(opts.nmea, 'utf8');
-    ({ rmcList, ggaList } = parseNmeaFile(nmeaText));
-    if (rmcList.length === 0) {
-      if (gpsPolicy === 'require') {
-        console.error('NMEA 中沒有有效的 $xxRMC（狀態 A）');
-        process.exit(1);
-      }
-      console.warn(
-        `NMEA 無有效 $xxRMC（狀態 A）；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
-      );
-    } else {
-      ggaUtc = attachGgaUtcMsMonotonic(ggaList, rmcList[0]);
-    }
-  }
-
-  const probe = ffprobeVideoMeta(opts.video);
-  const fps = probe.fps;
-  const durationSec = Number.isFinite(probe.duration) ? probe.duration : 0;
-  const maxFrame =
-    probe.nbFrames != null && probe.nbFrames > 0
-      ? probe.nbFrames - 1
-      : Math.max(0, Math.floor(durationSec * fps) - 1);
-
-  fs.mkdirSync(opts.outDir, { recursive: true });
-
   /** @type {any[]} */
   let jobs = [];
   let skippedCount = 0;
@@ -1317,11 +1263,194 @@ async function main() {
   }
 
   jobs.sort((a, b) => a.frameIndex - b.frameIndex);
+  return {
+    jobs,
+    skippedCount,
+    withGpsCount,
+    withoutGpsCount,
+    intervalUsed,
+    gpsPolicy,
+    offsetMinutes,
+  };
+}
+
+function collectPanoramaxCsvRows(jobs, offsetMinutes, { strict = false } = {}) {
+  const rows = [];
+  for (const job of jobs) {
+    const row = panoramaxCsvRowFromJob(job, offsetMinutes, { strict });
+    if (row) rows.push(row);
+  }
+  return rows;
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  if (opts.help) {
+    printHelp();
+    process.exit(0);
+  }
+  if (!opts.video) {
+    console.error('請提供 --video');
+    printHelp();
+    process.exit(1);
+  }
+  if (!opts.outDir) {
+    opts.outDir = defaultOutDirFromVideo(opts.video);
+  }
+  if (!opts.outDir) {
+    console.error('無法決定輸出目錄（請指定 --out）');
+    printHelp();
+    process.exit(1);
+  }
+
+  const windowCal =
+    opts.sampleDuration != null &&
+    Number.isFinite(opts.sampleDuration) &&
+    opts.sampleDuration > 0;
+  const fullCalByStep =
+    process.argv.includes('--sample-step') && !windowCal;
+  const sampleMode = windowCal || fullCalByStep;
+  const gpsPolicy = opts.gpsPolicy || 'require';
+  const allowMissingNmea = !sampleMode && (gpsPolicy === 'optional' || gpsPolicy === 'missing');
+
+  if (opts.panoramaxCsvOnly) {
+    const calFlags = ['--sample-duration', '--sample-start', '--sample-step'];
+    const used = calFlags.filter((f) => process.argv.includes(f));
+    if (used.length > 0) {
+      console.error(
+        `--panoramax-csv-only 不可與校正參數同時使用（${used.join(', ')}）`
+      );
+      process.exit(1);
+    }
+  }
+
+  if (!opts.nmea) {
+    if (!allowMissingNmea) {
+      console.error(
+        sampleMode
+          ? '請提供 --nmea（校正模式必須搭配 NMEA）'
+          : '請提供 --nmea'
+      );
+      printHelp();
+      process.exit(1);
+    }
+  }
+  if (!fs.existsSync(opts.video)) {
+    console.error('找不到影片:', opts.video);
+    process.exit(1);
+  }
+  if (opts.nmea && !fs.existsSync(opts.nmea)) {
+    if (!allowMissingNmea) {
+      console.error('找不到 NMEA:', opts.nmea);
+      process.exit(1);
+    }
+    console.warn(
+      `找不到 NMEA: ${opts.nmea}；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
+    );
+    opts.nmea = null;
+  } else if (!opts.nmea && allowMissingNmea) {
+    console.warn(
+      `未提供 NMEA；使用 1900-01-01 00:00:00 UTC 作為起始時間（gps-policy=${gpsPolicy}）`
+    );
+  }
+
+  if (sampleMode) {
+    const probe = ffprobeVideoMeta(opts.video);
+    const fps = probe.fps;
+    const maxFrame =
+      probe.nbFrames != null && probe.nbFrames > 0
+        ? probe.nbFrames - 1
+        : Math.max(0, Math.floor((probe.duration || 0) * fps) - 1);
+    fs.mkdirSync(opts.outDir, { recursive: true });
+    await runCalibrationSample(opts, fps, maxFrame);
+    await exiftool.end();
+    process.exit(0);
+  }
+
+  const offsetMinutes = parseTzOffsetToMinutes(opts.tzOffsetStr);
+
+  let rmcList = [];
+  let ggaList = [];
+  let ggaUtc = [];
+  if (opts.nmea) {
+    const nmeaText = fs.readFileSync(opts.nmea, 'utf8');
+    ({ rmcList, ggaList } = parseNmeaFile(nmeaText));
+    if (rmcList.length === 0) {
+      if (gpsPolicy === 'require') {
+        console.error('NMEA 中沒有有效的 $xxRMC（狀態 A）');
+        process.exit(1);
+      }
+      console.warn(
+        `NMEA 無有效 $xxRMC（狀態 A）；改以 1900-01-01 00:00:00 UTC 建立時間軸（gps-policy=${gpsPolicy}）`
+      );
+    } else {
+      ggaUtc = attachGgaUtcMsMonotonic(ggaList, rmcList[0]);
+    }
+  }
+
+  const probe = ffprobeVideoMeta(opts.video);
+  const fps = probe.fps;
+  const durationSec = Number.isFinite(probe.duration) ? probe.duration : 0;
+  const maxFrame =
+    probe.nbFrames != null && probe.nbFrames > 0
+      ? probe.nbFrames - 1
+      : Math.max(0, Math.floor(durationSec * fps) - 1);
+
+  try {
+    fs.mkdirSync(opts.outDir, { recursive: true });
+  } catch (err) {
+    console.error('無法建立輸出目錄:', opts.outDir, err.message || err);
+    process.exit(1);
+  }
+
+  const built = buildNormalModeJobs(opts, {
+    fps,
+    durationSec,
+    maxFrame,
+    rmcList,
+    ggaUtc,
+    offsetMinutes,
+  });
+  const {
+    jobs,
+    skippedCount,
+    withGpsCount,
+    withoutGpsCount,
+    intervalUsed,
+  } = built;
+
+  if (opts.panoramaxCsvOnly) {
+    let csvRows;
+    try {
+      csvRows = collectPanoramaxCsvRows(jobs, offsetMinutes, {
+        strict: opts.strict,
+      });
+    } catch (err) {
+      console.error(err.message || err);
+      process.exit(1);
+    }
+    try {
+      const csvPath = writePanoramaxCsv(opts.outDir, csvRows);
+      console.log(
+        `完成（panoramax-csv-only）：${csvRows.length} 列 → ${csvPath}（jobs=${jobs.length}，有 GPS ${withGpsCount}、缺 GPS ${withoutGpsCount}、略過 ${skippedCount}；未抽圖）`
+      );
+    } catch (err) {
+      console.error('無法寫入 panoramax.csv:', err.message || err);
+      process.exit(1);
+    }
+    return;
+  }
 
   const tmpPrefix = '_seq_';
   const tmpPattern = path.join(opts.outDir, `${tmpPrefix}%05d.jpg`);
 
   if (jobs.length === 0) {
+    try {
+      writePanoramaxCsv(opts.outDir, []);
+    } catch (err) {
+      console.error('無法寫入 panoramax.csv:', err.message || err);
+      process.exit(1);
+    }
     console.log('無可輸出項目。');
     process.exit(0);
   }
@@ -1329,58 +1458,84 @@ async function main() {
   const indices = jobs.map((j) => j.frameIndex);
   runFfmpegExtractBatch(opts.video, indices, tmpPattern, opts.jpegQuality);
 
+  /** @type {{ file: string, capture_time: string }[]} */
+  const csvRows = [];
+  let writeFailCount = 0;
+
   await runWithConcurrency(
     jobs.map((j, i) => ({ j, i })),
     opts.writeParallel,
     async ({ j, i }) => {
       const seqPath = path.join(opts.outDir, `${tmpPrefix}${String(i + 1).padStart(5, '0')}.jpg`);
-      if (!fs.existsSync(seqPath)) {
-        throw new Error(`預期輸出不存在: ${seqPath}`);
-      }
       const iso = formatIsoFilenameLocal(j.utcMs, offsetMinutes);
       const finalName = `${iso}_f${String(j.frameIndex).padStart(5, '0')}.jpg`;
-      const finalPath = path.join(opts.outDir, finalName);
-      fs.renameSync(seqPath, finalPath);
+      try {
+        if (!fs.existsSync(seqPath)) {
+          throw new Error(`預期輸出不存在: ${seqPath}`);
+        }
+        const finalPath = path.join(opts.outDir, finalName);
+        fs.renameSync(seqPath, finalPath);
 
-      await transformJpeg({ input: finalPath, rotateDeg: opts.rotateDeg, crop: opts.crop, jpegQuality: opts.jpegQuality });
+        await transformJpeg({ input: finalPath, rotateDeg: opts.rotateDeg, crop: opts.crop, jpegQuality: opts.jpegQuality });
 
-      const hasGps = j.gps != null;
-      const payload = {
-        latDec: hasGps ? j.gps.latDec : undefined,
-        lonDec: hasGps ? j.gps.lonDec : undefined,
-        utcMs: j.utcMs,
-        course: hasGps ? j.gps.course : undefined,
-        speedKmh: hasGps ? knotsToKmh(j.gps.speedKnots) : undefined,
-        altM:
-          hasGps && j.gga && Number.isFinite(j.gga.altitudeM)
-            ? j.gga.altitudeM
-            : undefined,
-        hdop:
-          hasGps && j.gga && Number.isFinite(j.gga.hdop) ? j.gga.hdop : undefined,
-        offsetMinutes,
-        make: opts.make,
-        model: opts.model,
-        artist: opts.artist,
-      };
+        const hasGps = j.gps != null;
+        const payload = {
+          latDec: hasGps ? j.gps.latDec : undefined,
+          lonDec: hasGps ? j.gps.lonDec : undefined,
+          utcMs: j.utcMs,
+          course: hasGps ? j.gps.course : undefined,
+          speedKmh: hasGps ? knotsToKmh(j.gps.speedKnots) : undefined,
+          altM:
+            hasGps && j.gga && Number.isFinite(j.gga.altitudeM)
+              ? j.gga.altitudeM
+              : undefined,
+          hdop:
+            hasGps && j.gga && Number.isFinite(j.gga.hdop) ? j.gga.hdop : undefined,
+          offsetMinutes,
+          make: opts.make,
+          model: opts.model,
+          artist: opts.artist,
+        };
 
-      await writeGpsExif(finalPath, payload);
+        await writeGpsExif(finalPath, payload);
 
-      const gpsNote = hasGps ? 'GPS' : 'no-GPS';
-      const srcNote = j.timeSource || 'nmea';
-      const ggaNote = hasGps
-        ? j.ggaSkipped
-          ? `GGA略過(Δ${j.deltaMs}ms)`
-          : j.deltaMs != null
-            ? `GGAΔ=${j.deltaMs}ms`
-            : j.gga
-              ? 'GGA'
-              : 'no-GGA'
-        : '';
-      console.log(
-        `${finalName}  frame=${j.frameIndex}  ${gpsNote}  ${srcNote}${ggaNote ? `  ${ggaNote}` : ''}`
-      );
+        const row = panoramaxCsvRowFromJob(j, offsetMinutes, {
+          strict: opts.strict,
+        });
+        if (row) csvRows.push(row);
+
+        const gpsNote = hasGps ? 'GPS' : 'no-GPS';
+        const srcNote = j.timeSource || 'nmea';
+        const ggaNote = hasGps
+          ? j.ggaSkipped
+            ? `GGA略過(Δ${j.deltaMs}ms)`
+            : j.deltaMs != null
+              ? `GGAΔ=${j.deltaMs}ms`
+              : j.gga
+                ? 'GGA'
+                : 'no-GGA'
+          : '';
+        console.log(
+          `${finalName}  frame=${j.frameIndex}  ${gpsNote}  ${srcNote}${ggaNote ? `  ${ggaNote}` : ''}`
+        );
+      } catch (err) {
+        writeFailCount += 1;
+        console.error(`失敗: ${finalName}`, err.message || err);
+        if (opts.strict && /檔名／capture_time 無效/.test(String(err.message || err))) {
+          throw err;
+        }
+      }
     }
   );
+
+  try {
+    const csvPath = writePanoramaxCsv(opts.outDir, csvRows);
+    console.log(`已寫入 ${csvPath}（${csvRows.length} 列）`);
+  } catch (err) {
+    console.error('無法寫入 panoramax.csv:', err.message || err);
+    await exiftool.end().catch(() => {});
+    process.exit(1);
+  }
 
   await exiftool.end();
   const foNote =
@@ -1396,8 +1551,11 @@ async function main() {
   const intervalNote =
     gpsPolicy === 'require' ? '' : `，sample-interval=${intervalUsed}`;
   console.log(
-    `完成：輸出 ${jobs.length}（有 GPS ${withGpsCount}、缺 GPS ${withoutGpsCount}、略過 ${skippedCount}）（gps-policy=${gpsPolicy}${intervalNote}，fps=${fps}，maxFrame=${maxFrame}，tz=${opts.tzOffsetStr}，gps-offset=${opts.gpsOffset}，write-parallel=${opts.writeParallel}${foNote}${rotateNote}${cropNote}）`
+    `完成：輸出 ${jobs.length - writeFailCount}/${jobs.length}（有 GPS ${withGpsCount}、缺 GPS ${withoutGpsCount}、略過 ${skippedCount}）（gps-policy=${gpsPolicy}${intervalNote}，fps=${fps}，maxFrame=${maxFrame}，tz=${opts.tzOffsetStr}，gps-offset=${opts.gpsOffset}，write-parallel=${opts.writeParallel}${foNote}${rotateNote}${cropNote}）`
   );
+  if (writeFailCount > 0) {
+    process.exit(1);
+  }
 }
 
 if (require.main === module) {
@@ -1413,13 +1571,16 @@ module.exports = {
   applyFrameOffset,
   buildExifTags,
   buildTimelineJobs,
+  collectPanoramaxCsvRows,
   cropTopLeftIfNeeded,
   defaultOutDirFromVideo,
   ffprobeVideoMeta,
   formatIsoFilenameLocal,
   frameIndexFromVideoTime,
   inferSampleInterval,
+  jpegBasenameForJob,
   knotsToKmh,
+  panoramaxCsvRowFromJob,
   parseTzOffsetToMinutes,
   rotateJpegIfNeeded,
   transformJpeg,
