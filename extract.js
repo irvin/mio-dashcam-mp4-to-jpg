@@ -758,8 +758,9 @@ function buildExifTags(meta) {
   };
 
   if (hasGps) {
-    tags.GPSLatitude = Math.abs(latDec);
-    tags.GPSLongitude = Math.abs(lonDec);
+    // 必須寫入帶正負號的十進位；若用 Math.abs 再配 Ref，ExifTool 會依正值覆寫成 N/E
+    tags.GPSLatitude = latDec;
+    tags.GPSLongitude = lonDec;
     tags.GPSLatitudeRef = latDec >= 0 ? 'N' : 'S';
     tags.GPSLongitudeRef = lonDec >= 0 ? 'E' : 'W';
     tags.GPSMapDatum = 'WGS-84';

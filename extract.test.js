@@ -1,7 +1,11 @@
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { describe, it } = require('node:test');
+const { after, describe, it } = require('node:test');
+const { exiftool } = require('exiftool-vendored');
+const sharp = require('sharp');
 
 const {
   DEFAULT_1900_UTC_MS,
@@ -13,6 +17,7 @@ const {
   inferSampleInterval,
   rotateJpegIfNeeded,
   transformJpeg,
+  writeGpsExif,
 } = require('./extract');
 
 function rmcAt(utcMs, lat = 35.0, lon = 139.0) {
@@ -236,6 +241,87 @@ describe('buildExifTags without GPS', () => {
     assert.ok(tags.GPSLongitude != null);
     assert.strictEqual(tags.GPSLatitudeRef, 'N');
     assert.strictEqual(tags.GPSLongitudeRef, 'E');
+  });
+
+  it('keeps signed latitude/longitude for S/W hemispheres', () => {
+    const southEast = buildExifTags({
+      latDec: -43.516,
+      lonDec: 172.626,
+      utcMs: Date.UTC(2026, 7, 16, 21, 48, 13),
+      offsetMinutes: 12 * 60,
+    });
+    assert.strictEqual(southEast.GPSLatitude, -43.516);
+    assert.strictEqual(southEast.GPSLongitude, 172.626);
+    assert.strictEqual(southEast.GPSLatitudeRef, 'S');
+    assert.strictEqual(southEast.GPSLongitudeRef, 'E');
+
+    const northWest = buildExifTags({
+      latDec: 43.516,
+      lonDec: -172.626,
+      utcMs: Date.UTC(2026, 7, 16, 21, 48, 13),
+      offsetMinutes: -12 * 60,
+    });
+    assert.strictEqual(northWest.GPSLatitude, 43.516);
+    assert.strictEqual(northWest.GPSLongitude, -172.626);
+    assert.strictEqual(northWest.GPSLatitudeRef, 'N');
+    assert.strictEqual(northWest.GPSLongitudeRef, 'W');
+  });
+});
+
+describe('writeGpsExif JPEG round-trip', () => {
+  after(async () => {
+    await exiftool.end();
+  });
+
+  async function writeAndReadGps(latDec, lonDec) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mio-exif-rt-'));
+    const jpegPath = path.join(dir, 'frame.jpg');
+    try {
+      await sharp({
+        create: {
+          width: 16,
+          height: 16,
+          channels: 3,
+          background: { r: 0, g: 0, b: 0 },
+        },
+      })
+        .jpeg()
+        .toFile(jpegPath);
+
+      await writeGpsExif(jpegPath, {
+        latDec,
+        lonDec,
+        utcMs: Date.UTC(2026, 7, 16, 21, 48, 13),
+        course: 295.09,
+        offsetMinutes: 12 * 60,
+      });
+
+      return await exiftool.read(jpegPath, {
+        readArgs: ['-n', '-GPSLatitude', '-GPSLongitude', '-GPSLatitudeRef', '-GPSLongitudeRef'],
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('round-trips south latitude / east longitude', async () => {
+    const tags = await writeAndReadGps(-43.516, 172.626);
+    assert.ok(tags.GPSLatitude < 0, `expected south lat, got ${tags.GPSLatitude}`);
+    assert.ok(tags.GPSLongitude > 0, `expected east lon, got ${tags.GPSLongitude}`);
+    assert.ok(Math.abs(tags.GPSLatitude - -43.516) < 1e-4);
+    assert.ok(Math.abs(tags.GPSLongitude - 172.626) < 1e-4);
+    assert.strictEqual(tags.GPSLatitudeRef, 'S');
+    assert.strictEqual(tags.GPSLongitudeRef, 'E');
+  });
+
+  it('round-trips north latitude / west longitude', async () => {
+    const tags = await writeAndReadGps(43.516, -172.626);
+    assert.ok(tags.GPSLatitude > 0, `expected north lat, got ${tags.GPSLatitude}`);
+    assert.ok(tags.GPSLongitude < 0, `expected west lon, got ${tags.GPSLongitude}`);
+    assert.ok(Math.abs(tags.GPSLatitude - 43.516) < 1e-4);
+    assert.ok(Math.abs(tags.GPSLongitude - -172.626) < 1e-4);
+    assert.strictEqual(tags.GPSLatitudeRef, 'N');
+    assert.strictEqual(tags.GPSLongitudeRef, 'W');
   });
 });
 
