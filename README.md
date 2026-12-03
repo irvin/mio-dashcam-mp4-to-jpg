@@ -66,6 +66,20 @@ node batch-extract.js \
   --model "MiVu 868W"
 ```
 
+### CARDV 後鏡頭（首幀浮水印）
+
+`batch-extract-cardv-b.js` 掃描指定目錄頂層的 `*B.MOV`，需要 PATH 裡有 Tesseract 和 FFmpeg。它從首幀左上角辨識日期時間，以 `--offset` 指定浮水印的時區（預設 `+09:00`），從影片第 0 秒起每秒抽一張，將時間寫入 JPEG 檔名和 EXIF。每支影片各自輸出到同名子目錄。
+
+```bash
+node batch-extract-cardv-b.js \
+  --video ./MIO/CARDV \
+  --only M0002B.MOV \
+  --offset +09:00 \
+  --out ./cardv-b-jpg
+```
+
+拿掉 `--only` 即可處理整批。已有輸出子目錄的影片會略過。辨識失敗、結果互相矛盾或無法完整解碼時會列出失敗檔名，並繼續處理其他影片。只在整支影片完成時才建立該支的輸出子目錄。
+
 ### MOV/MP4 內嵌 GPS（不用 NMEA 側檔）
 
 若影片本身可用 `exiftool -G1 -a -s -ee "-*gps*" <檔.MOV>` 讀出
