@@ -80,6 +80,8 @@ node batch-extract-cardv-b.js \
 
 拿掉 `--only` 即可處理整批。已有輸出子目錄的影片會略過。辨識失敗、結果互相矛盾或無法完整解碼時會列出失敗檔名，並繼續處理其他影片。只在整支影片完成時才建立該支的輸出子目錄。
 
+已有人工讀取的首幀時間時，可加上 `--start-times ./cardv-start-times.json`。JSON 格式為 `{"M0002B.MOV":"2026-10-30T17:02:24"}`，時間以 `--offset` 解讀。這個模式只處理清單上的影片，可直接用於沒有 Tesseract 的環境。
+
 ### MOV/MP4 內嵌 GPS（不用 NMEA 側檔）
 
 若影片本身可用 `exiftool -G1 -a -s -ee "-*gps*" <檔.MOV>` 讀出

@@ -50,11 +50,26 @@ async function readWatermark(video) {
   return candidates.values().next().value;
 }
 
-async function extractVideo(video, outRoot, target, offset) {
-  const start = await readWatermark(video);
+function readStartTimes(file) {
+  const timestamps = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!timestamps || typeof timestamps !== 'object' || Array.isArray(timestamps)) {
+    throw new Error('--start-times 須為影片檔名對應當地時間的 JSON 物件');
+  }
+  for (const [name, timestamp] of Object.entries(timestamps)) {
+    if (!videoPattern.test(name) || path.basename(name) !== name ||
+        typeof timestamp !== 'string' || parseWatermark(timestamp.replace('T', ' ')) !== timestamp) {
+      throw new Error(`--start-times 的項目無效：${name}，時間格式須為 YYYY-MM-DDTHH:mm:ss`);
+    }
+  }
+  return timestamps;
+}
+
+async function extractVideo(video, outRoot, target, offset, manualStart) {
+  const start = manualStart ?? await readWatermark(video);
   const startUtcMs = Date.parse(start + offset);
   const offsetMinutes = parseTzOffsetToMinutes(offset);
-  console.log(`[${path.basename(video)}] 首幀時間 ${start}${offset}`);
+  const source = manualStart ? '人工確認' : 'OCR';
+  console.log(`[${path.basename(video)}] 首幀時間 ${start}${offset}（${source}）`);
 
   const stage = fs.mkdtempSync(path.join(outRoot, '.cardv-b-'));
   try {
@@ -92,22 +107,24 @@ async function main() {
       video: { type: 'string', default: './MIO/CARDV' },
       out: { type: 'string', default: './cardv-b-jpg' },
       only: { type: 'string' },
+      'start-times': { type: 'string' },
       offset: { type: 'string', default: '+09:00' },
       help: { type: 'boolean', short: 'h' },
     },
   });
   if (values.help) {
-    console.log('node batch-extract-cardv-b.js [--video <CARDV 目錄>] [--out <輸出目錄>] [--offset <±HH:MM>] [--only <檔名B.MOV>]');
+    console.log('node batch-extract-cardv-b.js [--video <CARDV 目錄>] [--out <輸出目錄>] [--offset <±HH:MM>] [--only <檔名B.MOV>] [--start-times <JSON>]');
     return;
   }
   if (!/^[+-](?:[01]\d|2[0-3]):[0-5]\d$/.test(values.offset)) {
     throw new Error('--offset 須為 ±HH:MM，例如 +09:00');
   }
 
+  const startTimes = values['start-times'] ? readStartTimes(values['start-times']) : null;
   const videos = fs.readdirSync(values.video, { withFileTypes: true })
     .filter((entry) => entry.isFile() && videoPattern.test(entry.name))
     .map((entry) => entry.name)
-    .filter((name) => !values.only || name === values.only)
+    .filter((name) => (!values.only || name === values.only) && (!startTimes || Object.hasOwn(startTimes, name)))
     .sort();
   if (videos.length === 0) throw new Error('找不到符合條件的 *B.MOV');
 
@@ -123,7 +140,7 @@ async function main() {
       continue;
     }
     try {
-      const count = await extractVideo(path.join(values.video, name), values.out, target, values.offset);
+      const count = await extractVideo(path.join(values.video, name), values.out, target, values.offset, startTimes?.[name]);
       images += count;
       console.log(`[${name}] 完成，輸出 ${count} 張 JPEG`);
     } catch (err) {
