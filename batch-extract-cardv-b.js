@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
 const sharp = require('sharp');
 const { exiftool } = require('exiftool-vendored');
 const {
+  ffprobeVideoMeta,
   formatIsoFilenameLocal,
   parseTzOffsetToMinutes,
   runWithConcurrency,
@@ -13,6 +14,12 @@ const {
 } = require('./extract');
 
 const videoPattern = /B\.mov$/i;
+// 選取每個原始秒數的第一張可解碼畫面，再讓 image2 用秒數命名。
+const secondFilter = [
+  "select='gte(t,0)*if(isnan(prev_selected_t),1,gt(floor(t+0.000001),floor(prev_selected_t+0.000001)))'",
+  'setpts=floor(T+0.000001)/TB',
+  'settb=1/1',
+].join(',');
 
 function parseWatermark(text) {
   const match = /^(\d{4}-\d{2}-\d{2})\s+(\d{2})[:-]?(\d{2})[:-]?(\d{2})$/.exec(text.trim());
@@ -64,6 +71,79 @@ function readStartTimes(file) {
   return timestamps;
 }
 
+function recoverFirstUnindexedFrame(video, output) {
+  // CARDV 的 mdat 以三個長度前綴的 NAL 開頭：SPS、PPS、IDR。
+  // 缺少 moov 時沒有時間表，只能確定這一幀對應影片起點。
+  const buffer = Buffer.alloc(512 * 1024);
+  const fd = fs.openSync(video, 'r');
+  let bytesRead;
+  try {
+    bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (buffer.toString('ascii', 4, 8) !== 'ftyp' || buffer.toString('ascii', 40, 44) !== 'mdat') {
+    throw new Error('MOV 缺少索引，未找到 CARDV 的影像資料起點');
+  }
+  const nals = [];
+  let offset = 44;
+  for (const type of [7, 8, 5]) {
+    if (offset + 5 > bytesRead) throw new Error('缺少首幀的 H.264 資料');
+    const length = buffer.readUInt32BE(offset);
+    const end = offset + 4 + length;
+    if (length === 0 || end > bytesRead || (buffer[offset + 4] & 31) !== type) {
+      throw new Error('缺少首幀的完整 H.264 資料');
+    }
+    nals.push(Buffer.from([0, 0, 0, 1]), buffer.subarray(offset + 4, end));
+    offset = end;
+  }
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-xerror', '-f', 'h264', '-i', 'pipe:0',
+    '-frames:v', '1', '-q:v', '3', '-update', '1', output,
+  ], { input: Buffer.concat(nals), stdio: ['pipe', 'ignore', 'pipe'] });
+}
+
+function extractReadableFrames(video, stage) {
+  let duration;
+  try {
+    ({ duration } = ffprobeVideoMeta(video));
+  } catch (err) {
+    if (!err.message.includes('moov atom not found')) throw err;
+    recoverFirstUnindexedFrame(video, path.join(stage, 'frame-000000.jpg'));
+    return { expectedSeconds: null, decodeIssue: 'MOV 缺少索引，僅從原始影像資料取出首幀' };
+  }
+
+  const result = spawnSync('ffmpeg', [
+    '-v', 'error', '-fflags', '+discardcorrupt', '-err_detect', 'explode',
+    '-i', video, '-map', '0:v:0', '-vf', secondFilter, '-q:v', '3',
+    '-fps_mode', 'passthrough', '-enc_time_base', '1:1', '-frame_pts', '1',
+    path.join(stage, 'frame-%06d.jpg'),
+  ], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], maxBuffer: 8 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  const stderr = result.stderr.trim();
+  const corruption = stderr.match(/^.*(?:Invalid NAL unit size|corrupt input packet|Decoding error|partial file).*$/im)?.[0];
+  if (result.signal || (result.status !== 0 && !corruption)) {
+    throw new Error(stderr || `FFmpeg 中止（${result.signal ?? result.status}）`);
+  }
+  return {
+    expectedSeconds: Number.isFinite(duration) && duration > 0 ? Math.ceil(duration) : null,
+    decodeIssue: corruption ?? (stderr.split('\n')[0] || null),
+  };
+}
+
+function findMissingSeconds(seconds, expectedSeconds) {
+  if (expectedSeconds == null) return null;
+  const ranges = [];
+  let next = 0;
+  for (const second of seconds) {
+    if (second >= expectedSeconds) break;
+    if (second > next) ranges.push([next, second - 1]);
+    next = second + 1;
+  }
+  if (next < expectedSeconds) ranges.push([next, expectedSeconds - 1]);
+  return ranges;
+}
+
 async function extractVideo(video, outRoot, target, offset, manualStart) {
   const start = manualStart ?? await readWatermark(video);
   const startUtcMs = Date.parse(start + offset);
@@ -73,29 +153,41 @@ async function extractVideo(video, outRoot, target, offset, manualStart) {
 
   const stage = fs.mkdtempSync(path.join(outRoot, '.cardv-b-'));
   try {
-    execFileSync('ffmpeg', [
-      '-v', 'error', '-xerror', '-i', video, '-map', '0:v:0',
-      '-vf', 'fps=1:start_time=0:round=up:eof_action=pass',
-      '-q:v', '3', '-start_number', '0', path.join(stage, 'frame-%06d.jpg'),
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
-    const frames = fs.readdirSync(stage).filter((name) => /^frame-\d+\.jpg$/.test(name)).sort();
-    if (frames.length === 0) throw new Error('沒有成功擷取任何影格');
+    const { expectedSeconds, decodeIssue } = extractReadableFrames(video, stage);
+    const frames = fs.readdirSync(stage).flatMap((name) => {
+      const match = /^frame-(\d+)\.jpg$/.exec(name);
+      return match ? [{ name, second: Number(match[1]) }] : [];
+    }).sort((a, b) => a.second - b.second);
+    if (frames.length === 0) throw new Error(decodeIssue || '沒有成功擷取任何影格');
+    const missingSecondRanges = findMissingSeconds(frames.map((frame) => frame.second), expectedSeconds);
+    const partial = Boolean(decodeIssue || missingSecondRanges == null || missingSecondRanges.length);
 
-    // FPS 濾鏡從第 0 秒開始輸出。所有 EXIF 寫入結束後才發布該支影片的目錄。
+    // 所有 EXIF 寫入結束後才發布該支影片的目錄。
     let writeError;
-    await runWithConcurrency(frames, 4, async (frame, second) => {
+    await runWithConcurrency(frames, 4, async ({ name, second }) => {
       try {
         const utcMs = startUtcMs + second * 1000;
         const file = path.join(stage, `${formatIsoFilenameLocal(utcMs, offsetMinutes)}.jpg`);
-        fs.renameSync(path.join(stage, frame), file);
+        fs.renameSync(path.join(stage, name), file);
         await writeGpsExif(file, { utcMs, offsetMinutes });
       } catch (err) {
         writeError ??= err;
       }
     });
     if (writeError) throw writeError;
+    if (partial) {
+      const report = {
+        video: path.basename(video),
+        start: start + offset,
+        extractedImages: frames.length,
+        expectedSeconds,
+        missingSecondRanges,
+        decodeIssue,
+      };
+      fs.writeFileSync(path.join(stage, 'recovery.json'), JSON.stringify(report, null, 2) + '\n');
+    }
     fs.renameSync(stage, target);
-    return frames.length;
+    return { count: frames.length, partial };
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
@@ -131,6 +223,7 @@ async function main() {
   fs.mkdirSync(values.out, { recursive: true });
   let failed = 0;
   let skipped = 0;
+  let partialCount = 0;
   let images = 0;
   for (const name of videos) {
     const target = path.join(values.out, path.basename(name, path.extname(name)));
@@ -140,15 +233,20 @@ async function main() {
       continue;
     }
     try {
-      const count = await extractVideo(path.join(values.video, name), values.out, target, values.offset, startTimes?.[name]);
+      const { count, partial } = await extractVideo(path.join(values.video, name), values.out, target, values.offset, startTimes?.[name]);
       images += count;
-      console.log(`[${name}] 完成，輸出 ${count} 張 JPEG`);
+      if (partial) {
+        partialCount++;
+        console.warn(`[${name}] 部分救回，輸出 ${count} 張 JPEG，詳見 recovery.json`);
+      } else {
+        console.log(`[${name}] 完成，輸出 ${count} 張 JPEG`);
+      }
     } catch (err) {
       failed++;
       console.error(`[${name}] 失敗：${err.message}`);
     }
   }
-  console.log(`批次完成：成功 ${videos.length - failed - skipped} 支、失敗 ${failed} 支、略過 ${skipped} 支，共 ${images} 張 JPEG`);
+  console.log(`批次完成：完整 ${videos.length - failed - skipped - partialCount} 支、部分救回 ${partialCount} 支、失敗 ${failed} 支、略過 ${skipped} 支，共 ${images} 張 JPEG`);
   if (failed) process.exitCode = 1;
 }
 
